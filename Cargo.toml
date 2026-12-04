@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/zfm-core", "crates/zfm-ui", "crates/zfm-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+description = "UI replica of 7-Zip File Manager on 7zFM sources (iced, CPU rendering)"
+
+[workspace.dependencies]
+# CPU rendering only: wgpu is intentionally excluded (macOS VM without Metal).
+# "tiny-skia" -> iced_tiny_skia renderer (uses softbuffer internally).
+iced = { version = "0.14", default-features = false, features = [
+    "tiny-skia",
+    "crisp",
+    "thread-pool",
+    "x11",
+    "wayland",
+    "advanced",
+] }
+# Хеши File→CRC (IDM_CRC32..IDM_HASH_ALL; CRC32/CRC64 — вручную).
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+sha3 = "0.10"
+blake2s_simd = "1.0"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+smol_str = "0.2"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+
+# dev-only: headless репро рендера текста (tests/repro_text.rs), версии = Cargo.lock
+[patch.crates-io]
+# ZFM: damage-tracking iced 0.14 не учитывает anchor-семантику выравнивания
+# текста (Text::Cached::visible_bounds) → «призраки» при частичной перерисовке
+# (tiny-skia backend). Фикс в vendor/iced_graphics (см. NOTES.md).
+iced_graphics = { path = "vendor/iced_graphics" }

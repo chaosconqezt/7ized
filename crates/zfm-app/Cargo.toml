@@ -1,0 +1,20 @@
+[package]
+name = "zfm-app"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "zfm"
+path = "src/main.rs"
+
+[dependencies]
+zfm-core = { path = "../zfm-core" }
+zfm-ui = { path = "../zfm-ui" }
+iced.workspace = true
+
+[dev-dependencies]
+# iced::keyboard::Key::Character(SmolStr) в тестах клавиатуры
+smol_str.workspace = true
+# headless-рендер: тест overlay ПКМ-попапа (tests/smoke.rs)
+iced_tiny_skia = "=0.14.1"

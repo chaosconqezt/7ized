@@ -1,0 +1,13 @@
+[package]
+name = "zfm-core"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+
+[dependencies]
+md-5.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+blake2s_simd.workspace = true
+xxhash-rust.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "zfm-ui"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+
+[dependencies]
+zfm-core = { path = "../zfm-core" }
+iced.workspace = true
+
+[dev-dependencies]
+# headless-рендер (tests/preview_gui.rs, tests/repro_text.rs)
+iced_tiny_skia = "=0.14.1"
+tiny-skia = "0.11"
