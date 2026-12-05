@@ -667,10 +667,12 @@ where
             let w = match node {
                 Node::Item(item) => {
                     let text_w = measure(renderer, &item.text, font, TEXT_SIZE).width;
+                    // +28: зазор между подписью и ярлыком (при +12 строки вроде
+                    // «Open Outside  Shift+Enter» слипались на 13pt).
                     let accel_w = item
                         .accel
                         .as_deref()
-                        .map(|a| measure(renderer, a, font, TEXT_SIZE).width + 12.0)
+                        .map(|a| measure(renderer, a, font, TEXT_SIZE).width + 28.0)
                         .unwrap_or(0.0);
                     CHECK_GUTTER + ITEM_TEXT_X + text_w + accel_w + ITEM_TEXT_X + 6.0
                 }

@@ -269,11 +269,15 @@ pub fn address_bar<'a, Message: Clone + 'a>(
         .padding(Padding::new(2.0).left(7.0).right(7.0))
         .style(button::secondary)
         .on_press(map(Cmd::OpenParentFolder));
+    // Вертикальные падинги = 0: высота строки 13pt (17px) должна помещаться
+    // в бокс целиком — иначе iced центрирует текст в сжатом пространстве и
+    // он «уезжает» вверх/обрезается (баг «шрифт увеличился — съехал текст»).
     let input = text_input("", input)
         .on_input(on_input)
         .on_submit(on_submit())
-        .padding(3)
+        .padding(Padding::new(4.0).top(0.0).bottom(0.0))
         .size(TEXT_SIZE)
+        .line_height(core_text::LineHeight::Absolute(17.0.into()))
         .style(input_flat);
     let hist = button(text("▾").size(TEXT_SIZE))
         .padding(Padding::new(2.0).left(3.0).right(3.0))
@@ -415,6 +419,7 @@ pub fn panel_status<'a, Message: Clone + 'a>(
         .width(Length::Fixed(w))
         .height(Length::Fill)
         .padding(Padding::new(2.0).left(6.0))
+        .clip(true)
         .into()
     };
     let tail = |t: String| -> Element<'a, Message> {
@@ -427,6 +432,7 @@ pub fn panel_status<'a, Message: Clone + 'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(Padding::new(2.0).left(6.0))
+        .clip(true)
         .into()
     };
 

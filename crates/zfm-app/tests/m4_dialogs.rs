@@ -400,6 +400,10 @@ fn dialog_views_build_without_panic() {
     let p = M4Dialog::Progress(zfm_ui::dialogs::ProgressState {
         title: "Progress".to_string(),
         info: "test".to_string(),
+        started: std::time::Instant::now(),
+        pct: 42,
+        total: 12_006_802,
+        current: "big.bin".to_string(),
     });
     let _ = zfm_ui::dialogs::m4_view::<M4Msg>(&p, |m| m);
     let a = M4Dialog::About(zfm_ui::dialogs::AboutState);

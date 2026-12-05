@@ -45,19 +45,19 @@ pub const FS_COLUMNS: [Column; 8] = [
     Column {
         id: ColId::Size,
         title: s::COL_SIZE,
-        width: 100.0,
+        width: 110.0,
         align: ColAlign::Right,
     },
     Column {
         id: ColId::Modified,
         title: s::COL_MODIFIED,
-        width: 100.0,
+        width: 126.0,
         align: ColAlign::Left,
     },
     Column {
         id: ColId::Created,
         title: s::COL_CREATED,
-        width: 100.0,
+        width: 126.0,
         align: ColAlign::Left,
     },
     Column {
@@ -711,6 +711,10 @@ pub struct PanelState {
     /// Видимость колонок по индексам FS_COLUMNS (ShowColumnsContextMenu,
     /// PanelItems.cpp:1396-1440: Name — MF_GRAYED, всегда видима).
     pub visible_cols: [bool; 8],
+    /// Ширины колонок (px), 0 = штатная ширина FS_COLUMNS; у Name 0 =
+    /// гибкая (заполняет остаток, Explorer-style). Меняются перетаскиванием
+    /// границы заголовка (HDN_BEGINTRACK/HDN_DIVIDERDBLCLK: 220-240).
+    pub col_w: [f32; 8],
     /// Открытое контекстное меню заголовков: позиция (x, y) в окне.
     pub cols_menu: Option<(f32, f32)>,
     /// Inline-редактор F2 (EditLabel): индекс записи + текст.
@@ -737,6 +741,7 @@ impl Default for PanelState {
             history_open: false,
             view_mode: 3,
             visible_cols: [true; 8],
+            col_w: [0.0; 8],
             cols_menu: None,
             rename: None,
             flat_view: false,

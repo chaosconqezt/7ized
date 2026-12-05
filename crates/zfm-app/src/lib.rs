@@ -117,6 +117,8 @@ pub enum Message {
         ok: bool,
         summary: String,
     },
+    /// Тик прогресс-диалога: значения из compress::PROGRESS.
+    ProgressTick,
     /// Листинг архива (`7z l -slt`) из worker-потока (OpenItemInside).
     ArchiveListed {
         panel: usize,
@@ -155,6 +157,8 @@ pub enum PanelMsg {
     ListActivate(usize),
     /// Клик по заголовку колонки (OnColumnClick, PanelSort.cpp:248-252).
     ListHeader(ColId),
+    /// Ресайз колонки: индекс FS_COLUMNS + новая ширина px (HDN_TRACK).
+    ColWidth(usize, f32),
     AddressInput(String),
     AddressSubmit,
     /// Открыть/закрыть дропдаун крошек адресной строки.
@@ -489,6 +493,10 @@ impl App {
                 self.m4 = Some(M4Dialog::Progress(zfm_ui::dialogs::ProgressState {
                     title: "Progress".to_string(),
                     info: "Development preview (no operation).".to_string(),
+                    started: std::time::Instant::now(),
+                    pct: 0,
+                    total: 0,
+                    current: String::new(),
                 }));
             }
             Cmd::Dismiss => {
@@ -552,6 +560,13 @@ impl App {
                 // Контекстное меню колонок — только в режиме Details.
                 if self.panels[i].view_mode == 3 {
                     self.panels[i].cols_menu = Some((x, y));
+                }
+            }
+            PanelMsg::ColWidth(idx, w) => {
+                // Ресайз границы колонки (HDN_TRACK): ширина фиксируется,
+                // Name перестаёт быть гибкой (заполняет остаток).
+                if idx < FS_COLUMNS.len() {
+                    self.panels[i].col_w[idx] = w.max(30.0);
                 }
             }
             PanelMsg::ToggleColumn(col) => {
@@ -1235,19 +1250,14 @@ impl App {
         // Пароль: у каждой задачи свой -p (пустой = не спрашивать — консольный
         // 7z без -p виснет на запросе пароля из tty). Свой -p (создание архива
         // с паролем) не трогаем. Stash — ДО добавления -p: повтор с новым
-        // паролем заново подставит -p.
+        // паролем заново подставит -p. ВАЖНО: на КОМАНДАХ ЗАПИСИ пустой -p
+        // включает шифрование вывода → «Enter password:» и вечный вис
+        // (живьём на 7z 25.01) — см. apply_password.
         self.last_op = Some(RetryOp::Jobs {
             op,
             jobs: jobs.clone(),
         });
-        for (args, _) in &mut jobs {
-            if !args.iter().any(|a| a.starts_with("-p")) {
-                args.push(format!(
-                    "-p{}",
-                    self.archive_password.clone().unwrap_or_default()
-                ));
-            }
-        }
+        apply_password(&mut jobs, self.archive_password.as_deref().unwrap_or(""));
         let Some(exe) = compress::find_7z() else {
             self.m4 = Some(M4Dialog::Confirm(zfm_ui::dialogs::ConfirmState {
                 title: op.to_string(),
@@ -1264,18 +1274,34 @@ impl App {
         self.m4 = Some(M4Dialog::Progress(zfm_ui::dialogs::ProgressState {
             title: op.to_string(),
             info: cmdline,
+            started: std::time::Instant::now(),
+            pct: 0,
+            total: 0,
+            current: String::new(),
         }));
-        Task::perform(
+        let worker = Task::perform(
             async move {
                 let (tx, rx) = iced::futures::channel::oneshot::channel();
                 std::thread::spawn(move || {
-                    let _ = tx.send(run_7z_jobs(&exe, &jobs));
+                    let _ = tx.send(compress::run_7z_jobs_progress(&exe, &jobs));
                 });
                 rx.await
                     .unwrap_or((false, "7z: operation interrupted".to_string()))
             },
             move |(ok, summary)| Message::ArchiveOpDone { op, ok, summary },
-        )
+        );
+        // Тик 250 мс для прогресс-диалога; поток сам завершается, когда
+        // задание становится неактивным (без глобальных подписок).
+        let ticker = Task::stream(iced::futures::stream::unfold((), |_| async {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let active = compress::PROGRESS.lock().map(|p| p.active).unwrap_or(false);
+            if active {
+                Some((Message::ProgressTick, ()))
+            } else {
+                None
+            }
+        }));
+        Task::batch(vec![worker, ticker])
     }
 
     /// Итог операции: закрыть прогресс, обновить панель/статус или ошибку.
@@ -1344,6 +1370,17 @@ impl App {
             return task;
         }
         self.view_temp = None;
+        // Отмена пользователем: без ошибки, панели освежить.
+        if summary.trim() == "Cancelled" {
+            self.last_op = None;
+            let p = self.op_panel;
+            self.refresh_panel(p);
+            if self.num_panels > 1 {
+                self.refresh_panel(1 - p.min(1));
+            }
+            self.status = "Cancelled".to_string();
+            return Task::none();
+        }
         // Вложенный архив не открылся — вернуть состояние внешнего.
         if op == "Nested" {
             self.nested_tmp = None;
@@ -2526,6 +2563,14 @@ impl App {
 
     /// M4-диалоги: итог → действие (OnCopy/OnOK-пути).
     fn m4_update(&mut self, msg: M4Msg) -> Task<Message> {
+        // Отмена операции 7z: флаг в PROGRESS (worker убьёт процесс).
+        if matches!(msg, M4Msg::CancelOp) {
+            if let Ok(mut p) = compress::PROGRESS.lock() {
+                p.cancel = true;
+            }
+            self.m4 = None;
+            return Task::none();
+        }
         let Some(dlg) = self.m4.as_mut() else {
             return Task::none();
         };
@@ -2797,6 +2842,16 @@ impl App {
             return Task::none();
         }
         // Результат консольного 7z — до модальных guard'ов (мог быть Esc).
+        if let Message::ProgressTick = message {
+            if let Some(M4Dialog::Progress(s)) = &mut self.m4
+                && let Ok(p) = compress::PROGRESS.lock()
+            {
+                s.pct = p.pct;
+                s.total = p.total;
+                s.current = p.current.clone();
+            }
+            return Task::none();
+        }
         if let Message::ArchiveOpDone { op, ok, summary } = message {
             return self.on_archive_done(op, ok, summary);
         }
@@ -3026,12 +3081,14 @@ fn panel_view<'a>(app: &'a App, i: usize) -> Element<'a, Message> {
         &app.prefs,
         p.view_mode,
         &p.visible_cols,
+        &p.col_w,
         move |k: usize, ctrl: bool, shift: bool| {
             Message::Panel(i, PanelMsg::ListClick(k, ctrl, shift))
         },
         move |k| Message::Panel(i, PanelMsg::ListActivate(k)),
         move |c| Message::Panel(i, PanelMsg::ListHeader(c)),
         move |x, y| Message::Panel(i, PanelMsg::HeaderCtx(x, y)),
+        move |c: usize, w: f32| Message::Panel(i, PanelMsg::ColWidth(c, w)),
         move |k, x, y| Message::Panel(i, PanelMsg::ContextMenu(k, x, y)),
         p.rename.clone(),
     );
@@ -3121,6 +3178,35 @@ pub fn view(state: &App) -> Element<'_, Message> {
 }
 
 // ─────────────── Аргументы консольного 7z для Add-диалога ───────────────
+
+/// Команды 7z, которым `-p{пароль}` нужен всегда: чтение архива.
+/// Пустой пароль (`-p`) = fail-fast на зашифрованном архиве (без запроса).
+const READ_CMDS: &[&str] = &["l", "x", "e", "t"];
+
+/// Подстановка `-p{пароль}` в задачи запуска 7z (правило tty):
+/// * команды чтения (`l/x/e/t`) — всегда, пустой пароль = `-p` (fail-fast);
+/// * команды записи (`a/u/d/rn`) — ТОЛЬКО с непустым паролем: пустой `-p`
+///   включает шифрование вывода → 7z печатает «Enter password:» и ВИСНЕТ
+///   вечно (живьём проверено на 7z 25.01 — баг «архив не создаётся»);
+/// * уже заданный свой `-p` (создание архива с шифрованием) не трогаем.
+pub fn apply_password(jobs: &mut [(Vec<String>, Option<PathBuf>)], password: &str) {
+    for (args, _) in jobs.iter_mut() {
+        if args.iter().any(|a| a.starts_with("-p")) {
+            continue;
+        }
+        // Команда — первый не-флаг (7z: `7z <command> [<switches>…] …`);
+        // защита от перестановок — read-команда без -p виснет на запросе.
+        let cmd = args
+            .iter()
+            .find(|a| !a.starts_with('-'))
+            .map(String::as_str)
+            .unwrap_or("");
+        if !READ_CMDS.contains(&cmd) && password.is_empty() {
+            continue;
+        }
+        args.push(format!("-p{password}"));
+    }
+}
 
 /// Соответствия резолверов диалога → свитчи 7z: `a`/`u`, `-t`, `-mx`, `-mm`,
 /// `-md`, `-ms`, `-mmt`, `-p`/`-mhe`, `-mem=AES256`, `-v`, `-sfx`, `-sdel`,

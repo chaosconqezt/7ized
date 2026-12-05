@@ -893,3 +893,116 @@ fn find_7z_in_path_walks_path_dirs() {
     assert!(compress::find_7z_in_path(&only_empty).is_none());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// ─── Баг Windows 2026-11-25: «спрашивает пароль и архив не создаётся» ───
+// Корень: пустой `-p` на КОМАНДАХ ЗАПИСИ включает шифрование вывода →
+// 7z печатает «Enter password:» и виснет вечно (живьём на 7z 25.01).
+
+#[test]
+fn apply_password_read_cmds_always_get_p() {
+    for cmd in ["l", "x", "e", "t"] {
+        let mut jobs = vec![(vec![cmd.to_string(), "a.7z".into()], None)];
+        zfm_app::apply_password(&mut jobs, "");
+        assert_eq!(
+            jobs[0].0.last().map(String::as_str),
+            Some("-p"),
+            "{cmd}: пустой -p обязателен (fail-fast, без запроса)"
+        );
+        let mut jobs = vec![(vec![cmd.to_string(), "a.7z".into()], None)];
+        zfm_app::apply_password(&mut jobs, "s3cret");
+        assert_eq!(jobs[0].0.last().map(String::as_str), Some("-ps3cret"));
+    }
+}
+
+#[test]
+fn apply_password_write_cmds_only_with_password() {
+    for cmd in ["a", "u", "d", "rn"] {
+        // Пустой пароль → -p НЕ добавляем (иначе 7z виснет на запросе
+        // шифрования — баг «архив не создаётся»).
+        let mut jobs = vec![(vec![cmd.to_string(), "x.7z".into(), "f.txt".into()], None)];
+        zfm_app::apply_password(&mut jobs, "");
+        assert!(
+            !jobs[0].0.iter().any(|a| a.starts_with("-p")),
+            "{cmd}: пустой -p добавлять НЕЛЬЗЯ (hang)"
+        );
+        // Непустой пароль → -p нужен (обновление зашифрованного архива).
+        let mut jobs = vec![(vec![cmd.to_string(), "x.7z".into(), "f.txt".into()], None)];
+        zfm_app::apply_password(&mut jobs, "s3cret");
+        assert_eq!(
+            jobs[0].0.last().map(String::as_str),
+            Some("-ps3cret"),
+            "{cmd}"
+        );
+    }
+}
+
+#[test]
+fn apply_password_keeps_explicit_p() {
+    // Создание архива с шифрованием: свой -p (password1) не перетирается.
+    let mut jobs = vec![(
+        vec!["a".into(), "-psecret".into(), "x.7z".into(), "f".into()],
+        None,
+    )];
+    zfm_app::apply_password(&mut jobs, "other");
+    assert_eq!(
+        jobs[0].0.iter().filter(|a| a.starts_with("-p")).count(),
+        1,
+        "должен остаться ровно один -p"
+    );
+    assert!(jobs[0].0.contains(&"-psecret".to_string()));
+}
+
+#[test]
+fn live_7z_write_without_password_does_not_hang() {
+    // Интеграционный с реальным 7z: команда записи `a` с пустым паролем
+    // обязана завершиться и создать архив (регрессия вечного виса).
+    // Без установленного 7z тест пропускается.
+    let Some(exe) = compress::find_7z() else {
+        eprintln!("7z не найден — пропуск live-теста");
+        return;
+    };
+    let base = std::env::temp_dir().join(format!("zfm_pwd_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("data")).unwrap();
+    std::fs::write(base.join("data/f.txt"), "hello").unwrap();
+    let mut jobs = vec![(
+        vec![
+            "a".into(),
+            base.join("out.7z").to_string_lossy().into_owned(),
+            "data/f.txt".into(),
+        ],
+        Some(base.clone()),
+    )];
+    zfm_app::apply_password(&mut jobs, "");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let jobs2 = jobs.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(zfm_app::run_7z_jobs(&exe, &jobs2));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok((ok, summary)) => {
+            assert!(ok, "a без пароля: {summary}");
+            assert!(base.join("out.7z").exists(), "архив не создан");
+        }
+        Err(_) => panic!("7z завис на команде записи («Enter password:») — баг вернулся"),
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn apply_password_finds_command_after_flags() {
+    // Защита: команда может идти после свитчов — read-команда всё равно
+    // должна получить -p (иначе вис на запросе пароля шифрованного архива).
+    let mut jobs = vec![(
+        vec!["-bd".to_string(), "l".to_string(), "a.7z".to_string()],
+        None,
+    )];
+    zfm_app::apply_password(&mut jobs, "");
+    assert_eq!(jobs[0].0.last().map(String::as_str), Some("-p"));
+    let mut jobs = vec![(
+        vec!["-bd".to_string(), "a".to_string(), "x.7z".to_string()],
+        None,
+    )];
+    zfm_app::apply_password(&mut jobs, "");
+    assert!(!jobs[0].0.iter().any(|a| a.starts_with("-p")));
+}

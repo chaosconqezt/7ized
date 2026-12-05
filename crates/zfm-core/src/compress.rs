@@ -1161,3 +1161,255 @@ pub fn is_password_error(text: &str) -> bool {
     let t = text.to_lowercase();
     t.contains("password") || t.contains("headers error") || t.contains("encrypted")
 }
+
+// ─────────────── Прогресс заданий (7z -bsp1) ───────────────
+
+/// Прогресс текущего задания 7z (пишет run_7z_jobs_progress, читает
+/// прогресс-диалог). `-bsp1` пишет «NN% [N + ]имя» с перерисовкой `\b`.
+#[derive(Debug, Default, Clone)]
+pub struct JobProgress {
+    /// Процент выполнения (0..=100, последний из потока).
+    pub pct: u32,
+    /// Всего байт («N file(s), M bytes»); 0 = неизвестно.
+    pub total: u64,
+    /// Текущий файл.
+    pub current: String,
+    /// Задание выполняется.
+    pub active: bool,
+    /// Запрошена отмена (Cancel прогресс-диалога).
+    pub cancel: bool,
+}
+
+/// Общий прогресс текущего задания 7z.
+pub static PROGRESS: std::sync::Mutex<JobProgress> = std::sync::Mutex::new(JobProgress {
+    pct: 0,
+    total: 0,
+    current: String::new(),
+    active: false,
+    cancel: false,
+});
+
+/// Сканирование окна вывода `-bsp1`: общий объём, процент, текущий файл.
+/// Совпадения берём ПОСЛЕДНИЕ (процент монотонен); окно перекрывается на
+/// хвост, чтобы совпадение не резалось на границе прочитанных кусков.
+fn scan_progress(window: &str, p: &mut JobProgress) {
+    // Общий объём: «2 files, 5120000 bytes» (не «Archive size: …»!).
+    if p.total == 0 {
+        let mut rest = window;
+        while let Some(pos) = rest.find(" file") {
+            let tail = &rest[pos..];
+            if let Some(e) = tail.find(" bytes")
+                && let Some(ds) = tail[..e].rfind(", ")
+            {
+                let digits: String = tail[ds + 2..e]
+                    .chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(v) = digits.parse::<u64>()
+                    && v > 0
+                {
+                    p.total = v;
+                }
+            }
+            rest = &rest[pos + 5..];
+        }
+    }
+    // Последний «NN%» (0..=100) + имя после него.
+    let b = window.as_bytes();
+    for i in (0..window.len()).rev() {
+        if b[i] != b'%' {
+            continue;
+        }
+        let mut j = i;
+        let mut val: u32 = 0;
+        let mut mul: u32 = 1;
+        let mut nd = 0;
+        while j > 0 && nd < 3 {
+            let c = b[j - 1];
+            if c.is_ascii_digit() {
+                val += u32::from(c - b'0') * mul;
+                mul *= 10;
+                nd += 1;
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+        if nd == 0 || val > 100 {
+            continue;
+        }
+        p.pct = val;
+        // Имя: «…% + big.bin» / «…% 1 + b.bin» — до перерисовки '\b'.
+        let rest = window[i + 1..].trim_start();
+        if let Some(k) = rest.find('+')
+            && k <= 8
+        {
+            let name: String = rest[k + 1..]
+                .trim_start()
+                .chars()
+                .take_while(|c| *c != '\x08')
+                .collect();
+            let name = name.trim().to_string();
+            if !name.is_empty() {
+                p.current = name;
+            }
+        }
+        break;
+    }
+}
+
+/// Как `run_7z_jobs`, но с `-bsp1`: живой прогресс в `PROGRESS` (для
+/// прогресс-диалога) и опрос отмены (Cancel → kill процесса). Отмена →
+/// `(false, "Cancelled")`.
+pub fn run_7z_jobs_progress(
+    exe: &std::path::Path,
+    jobs: &[(Vec<String>, Option<std::path::PathBuf>)],
+) -> (bool, String) {
+    {
+        let mut p = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+        *p = JobProgress {
+            active: true,
+            ..JobProgress::default()
+        };
+    }
+    let mut ok = true;
+    let mut summary = String::new();
+    'jobs: for (args, cwd) in jobs {
+        let mut full = args.clone();
+        if !full.iter().any(|a| a == "-bsp1") {
+            full.push("-bsp1".to_string());
+        }
+        let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(&refs)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                ok = false;
+                summary = format!("7z: {e}");
+                break;
+            }
+        };
+        let mut out_pipe = child.stdout.take();
+        let mut err_pipe = child.stderr.take();
+        let out_reader = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut text = String::new();
+            if let Some(o) = out_pipe.as_mut() {
+                let mut tail = String::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = match o.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    text.push_str(&chunk);
+                    let window = format!("{tail}{chunk}");
+                    if let Ok(mut p) = PROGRESS.lock() {
+                        scan_progress(&window, &mut p);
+                    }
+                    let wb = window.as_bytes();
+                    tail =
+                        String::from_utf8_lossy(&wb[wb.len().saturating_sub(256)..]).into_owned();
+                }
+            }
+            text
+        });
+        let err_reader = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut s = String::new();
+            if let Some(e) = err_pipe.as_mut() {
+                let _ = e.read_to_string(&mut s);
+            }
+            s
+        });
+        let status = loop {
+            if PROGRESS.lock().map(|p| p.cancel).unwrap_or(false) {
+                let _ = child.kill();
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(80)),
+                Err(e) => {
+                    ok = false;
+                    summary = format!("7z: {e}");
+                    break 'jobs;
+                }
+            }
+        };
+        let mut text = out_reader.join().unwrap_or_default();
+        text.push_str(&err_reader.join().unwrap_or_default());
+        let cancelled = PROGRESS.lock().map(|p| p.cancel).unwrap_or(false);
+        if cancelled {
+            ok = false;
+            summary = "Cancelled".to_string();
+            break 'jobs;
+        }
+        if status.success() {
+            summary = text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("Everything is Ok")
+                .to_string();
+        } else {
+            ok = false;
+            let tail: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            let start = tail.len().saturating_sub(6);
+            summary = tail[start..].join("\n");
+            break 'jobs;
+        }
+    }
+    {
+        let mut p = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+        p.active = false;
+        p.cancel = false;
+    }
+    (ok, summary)
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn bsp1_percent_and_name() {
+        let mut p = JobProgress::default();
+        let w = "Add new data to archive: 2 files, 5120000 bytes (5000 KiB)\n\n  0%\x08\x08\x08\x08    \x08\x08\x08\x08 69% 1 + b.bin\x08\x08";
+        scan_progress(w, &mut p);
+        assert_eq!(p.total, 5_120_000);
+        assert_eq!(p.pct, 69);
+        assert_eq!(p.current, "b.bin");
+    }
+
+    #[test]
+    fn bsp1_window_overlap() {
+        // Совпадение на границе кусков: окно = хвост + кусок.
+        let mut p = JobProgress {
+            total: 1,
+            ..JobProgress::default()
+        };
+        scan_progress(" 15% + a.bin\x08", &mut p);
+        scan_progress("\x08 21% + b.bin\x08", &mut p);
+        assert_eq!(p.pct, 21);
+        assert_eq!(p.current, "b.bin");
+    }
+
+    #[test]
+    fn total_not_from_archive_size() {
+        let mut p = JobProgress::default();
+        scan_progress("  0M Scan 1 file, 62914560 bytes (60 MiB)", &mut p);
+        assert_eq!(p.total, 62_914_560);
+        let mut p2 = JobProgress::default();
+        scan_progress("Archive size: 62918577 bytes (61 MiB)", &mut p2);
+        assert_eq!(p2.total, 0);
+        assert_eq!(p2.pct, 0);
+    }
+}

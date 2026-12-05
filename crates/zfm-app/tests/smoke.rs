@@ -154,6 +154,7 @@ fn custom_widgets_have_stateful_state() {
     let sort = zfm_core::model::SortState::default();
     let prefs = zfm_core::model::Prefs::default();
     let visible = [true; 8];
+    let col_w = [0.0; 8];
     let dl = DetailsList::new(
         &entries,
         &sel,
@@ -161,10 +162,12 @@ fn custom_widgets_have_stateful_state() {
         &prefs,
         3,
         &visible,
+        &col_w,
         |i: usize, c: bool, s: bool| Message::Panel(0, PanelMsg::ListClick(i, c, s)),
         |i| Message::Panel(0, PanelMsg::ListActivate(i)),
         |c| Message::Panel(0, PanelMsg::ListHeader(c)),
         |x: f32, y: f32| Message::Panel(0, PanelMsg::HeaderCtx(x, y)),
+        |c: usize, w: f32| Message::Panel(0, PanelMsg::ColWidth(c, w)),
         |k: usize, x: f32, y: f32| Message::Panel(0, PanelMsg::ContextMenu(k, x, y)),
         None,
     );
@@ -680,4 +683,66 @@ fn modal_dialog_clears_popups_and_blocks_overlay() {
         .is_none(),
         "disabled-меню не должно строить overlay"
     );
+}
+
+// ───────── Баг Windows 2026-11-25: ресайз колонок + протяжка ─────────
+
+#[test]
+fn col_width_drag_sets_panel_width() {
+    // HDN_TRACK: ColWidth фиксирует ширину колонки (минимум 30px);
+    // Name без ресайза остаётся гибкой (col_w[Name] == 0).
+    let mut app = App::default();
+    let _ = zfm_app::update(&mut app, Message::Panel(0, PanelMsg::ColWidth(1, 220.0)));
+    assert_eq!(app.panels[0].col_w[1], 220.0);
+    let _ = zfm_app::update(&mut app, Message::Panel(0, PanelMsg::ColWidth(1, 5.0)));
+    assert_eq!(app.panels[0].col_w[1], 30.0, "меньше минимума не даём");
+    let _ = zfm_app::update(&mut app, Message::Panel(1, PanelMsg::ColWidth(2, 90.0)));
+    assert_eq!(app.panels[1].col_w[2], 90.0, "колонки панелей независимы");
+}
+
+#[test]
+fn drag_select_flow_expands_range_from_press_anchor() {
+    // Контракт протяжки (сообщения виджета): press → одиночное выделение;
+    // move (ListClick со shift) расширяет диапазон от якоря нажатия.
+    let base = std::env::temp_dir().join("zfm_drag_flow");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for f in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        std::fs::write(base.join(f), "x").unwrap();
+    }
+    let mut app = App::default();
+    let _ = zfm_app::update(
+        &mut app,
+        Message::Panel(
+            0,
+            PanelMsg::AddressInput(base.to_string_lossy().into_owned()),
+        ),
+    );
+    let _ = zfm_app::update(&mut app, Message::Panel(0, PanelMsg::AddressSubmit));
+    let (i_a, i_b, i_d) = {
+        let e = &app.panels[0].entries;
+        let idx = |n: &str| e.iter().position(|x| x.name == n).unwrap();
+        (idx("a.txt"), idx("b.txt"), idx("d.txt"))
+    };
+
+    // Протяжка a.txt → d.txt: press(a), move(b), move(d).
+    let _ = zfm_app::update(
+        &mut app,
+        Message::Panel(0, PanelMsg::ListClick(i_a, false, false)),
+    );
+    let _ = zfm_app::update(
+        &mut app,
+        Message::Panel(0, PanelMsg::ListClick(i_b, false, true)),
+    );
+    let _ = zfm_app::update(
+        &mut app,
+        Message::Panel(0, PanelMsg::ListClick(i_d, false, true)),
+    );
+    let sel = &app.panels[0].selection;
+    assert_eq!(sel.count(), 4, "диапазон a..=d из четырёх файлов");
+    assert!(
+        sel.contains(i_a) && sel.contains(i_d),
+        "якорь и конец выделены"
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }

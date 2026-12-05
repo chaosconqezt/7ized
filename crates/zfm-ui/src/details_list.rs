@@ -50,6 +50,8 @@ const ICON_SZ: f32 = 32.0;
 const ITEM_CW: f32 = 170.0;
 const ITEM_CH: f32 = 19.0;
 const SM_ICON_SZ: f32 = 16.0;
+/// Минимальная ширина колонки при ресайзе (px).
+const COL_MIN_W: f32 = 30.0;
 
 // ——— Палитра иконок (системные образцы XP/Vista) ———
 
@@ -68,6 +70,15 @@ pub struct ListState {
     last_click: Option<(Instant, usize)>,
     /// Протяжка ЛКМ: строка нажатия (None = протяжки нет).
     drag_row: Option<usize>,
+    /// Последняя строка, по которой протяжка уже опубликовала диапазон.
+    drag_sent: Option<usize>,
+    /// Кандидат в двойной клик (активируем на отпускании, если не было
+    /// движения — Win32 ListView: двойным считается клик БЕЗ протяжки).
+    pending_double: bool,
+    /// Точка нажатия ЛКМ (порог протяжки против ложного double).
+    press_pt: (f32, f32),
+    /// Ресайз колонки: (индекс FS_COLUMNS, x старта, стартовая ширина).
+    resize: Option<(usize, f32, f32)>,
     /// Элемент под курсором (hot-track).
     hover_row: Option<usize>,
     /// Фокус клавиатуры (рамка; Win32 LVIS_FOCUSED).
@@ -86,11 +97,15 @@ where
     view_mode: u8,
     /// Видимость колонок FS_COLUMNS (ShowColumnsContextMenu).
     visible: &'a [bool; 8],
+    /// Ширины колонок (PanelState.col_w): 0 = штатная; Name 0 = гибкая.
+    col_w: &'a [f32; 8],
     on_click: Box<dyn Fn(usize, bool, bool) -> Message + 'a>,
     on_activate: Box<dyn Fn(usize) -> Message + 'a>,
     on_header: Box<dyn Fn(ColId) -> Message + 'a>,
     /// ПКМ по заголовку: (x, y) в координатах окна → контекстное меню колонок.
     on_header_ctx: Box<dyn Fn(f32, f32) -> Message + 'a>,
+    /// Ресайз колонки: индекс FS_COLUMNS + новая ширина px.
+    on_width: Box<dyn Fn(usize, f32) -> Message + 'a>,
     /// ПКМ по списку (OnContextMenu, PanelMenu.cpp:1100-1145):
     /// индекс строки (usize::MAX — пустое место) + позиция в окне.
     on_context: Box<dyn Fn(usize, f32, f32) -> Message + 'a>,
@@ -127,10 +142,12 @@ where
         prefs: &'a Prefs,
         view_mode: u8,
         visible: &'a [bool; 8],
+        col_w: &'a [f32; 8],
         on_click: impl Fn(usize, bool, bool) -> Message + 'a,
         on_activate: impl Fn(usize) -> Message + 'a,
         on_header: impl Fn(ColId) -> Message + 'a,
         on_header_ctx: impl Fn(f32, f32) -> Message + 'a,
+        on_width: impl Fn(usize, f32) -> Message + 'a,
         on_context: impl Fn(usize, f32, f32) -> Message + 'a,
         rename: Option<(usize, String)>,
     ) -> Self {
@@ -141,10 +158,12 @@ where
             prefs,
             view_mode,
             visible,
+            col_w,
             on_click: Box::new(on_click),
             on_activate: Box::new(on_activate),
             on_header: Box::new(on_header),
             on_header_ctx: Box::new(on_header_ctx),
+            on_width: Box::new(on_width),
             on_context: Box::new(on_context),
             rename,
         }
@@ -205,18 +224,25 @@ where
                     total_h: inner_h,
                 }
             }
-            _ => Metrics {
-                cols: 1,
-                items_per_col: n,
-                cell_w: inner_w,
-                cell_h: ROW_H,
-                col_major: false,
-                header_h: HEADER_H,
-                body_w: inner_w,
-                body_h: inner_h - HEADER_H,
-                total_w: inner_w,
-                total_h: n as f32 * ROW_H,
-            },
+            _ => {
+                // Details: полотно по ширине = сумма колонок (после ресайза
+                // может быть шире окна → горизонтальная прокрутка, Win32
+                // ListView показывает h-scrollbar в Details).
+                let cols = self.column_layout(inner_w - BAR_W);
+                let total_w = cols.last().map(|(_, x, w, _, _)| x + w).unwrap_or(inner_w);
+                Metrics {
+                    cols: 1,
+                    items_per_col: n,
+                    cell_w: inner_w,
+                    cell_h: ROW_H,
+                    col_major: false,
+                    header_h: HEADER_H,
+                    body_w: inner_w,
+                    body_h: inner_h - HEADER_H,
+                    total_w: total_w.max(inner_w),
+                    total_h: n as f32 * ROW_H,
+                }
+            }
         }
     }
 
@@ -237,24 +263,68 @@ where
     /// остальные — фиксированные (GetColumnWidth: 160/100; Name растягивается
     /// как Explorer-style колонка имён).
     fn column_layout(&self, inner_width: f32) -> Vec<(ColId, f32, f32, ColAlign, &'static str)> {
+        // col_w[i] > 0 — ширина после ресайза границы; Name без ресайза —
+        // гибкая (заполняет остаток), остальные без ресайза — штатные.
+        let width_of = |i: usize, c: &zfm_core::model::Column| -> f32 {
+            if self.col_w[i] > 0.0 {
+                self.col_w[i]
+            } else {
+                c.width
+            }
+        };
         let fixed: f32 = FS_COLUMNS
             .iter()
             .enumerate()
             .filter(|(i, c)| self.visible[*i] && c.id != ColId::Name)
-            .map(|(_, c)| c.width)
+            .map(|(i, c)| width_of(i, c))
             .sum();
-        let name_w = (inner_width - fixed).max(NAME_MIN_W);
+        let name_idx = FS_COLUMNS
+            .iter()
+            .position(|c| c.id == ColId::Name)
+            .unwrap_or(0);
+        let name_w = if self.col_w[name_idx] > 0.0 {
+            self.col_w[name_idx]
+        } else {
+            (inner_width - fixed).max(NAME_MIN_W)
+        };
         let mut out = Vec::with_capacity(FS_COLUMNS.len());
         let mut x = 0.0;
         for (i, c) in FS_COLUMNS.iter().enumerate() {
             if !self.visible[i] {
                 continue;
             }
-            let w = if c.id == ColId::Name { name_w } else { c.width };
+            let w = if c.id == ColId::Name {
+                name_w
+            } else {
+                width_of(i, c)
+            };
             out.push((c.id, x, w, c.align, c.title));
             x += w;
         }
         out
+    }
+
+    /// Граница колонки в шапке (±4px): индекс FS_COLUMNS колонки СЛЕВА от
+    /// границы (HDN_BEGINTRACK — перетаскивание dividers).
+    fn divider_at(
+        &self,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+        cols: &[(ColId, f32, f32, ColAlign, &'static str)],
+        scroll_x: f32,
+    ) -> Option<usize> {
+        let pos = cursor.position()?;
+        if pos.y < bounds.y + 1.0 || pos.y > bounds.y + 1.0 + HEADER_H {
+            return None;
+        }
+        let x = pos.x - (bounds.x + 1.0) + scroll_x;
+        for (id, col_x, w, _, _) in cols {
+            let idx = FS_COLUMNS.iter().position(|c| c.id == *id)?;
+            if (x - (col_x + w)).abs() <= 4.0 {
+                return Some(idx);
+            }
+        }
+        None
     }
 }
 
@@ -327,6 +397,8 @@ where
         let body_h = inner.height - HEADER_H;
         let body_w = cols.last().map(|(_, x, w, _, _)| x + w).unwrap_or(0.0);
         let m = self.metrics(inner.width, inner.height);
+        // Горизонтальная прокрутка Details: смещение полотна колонок.
+        let x_off = -state.scroll_x;
 
         renderer.with_layer(inner, |renderer| {
             // ——— Заголовки колонок ———
@@ -343,11 +415,14 @@ where
                 theme::CHROME_BG,
             );
             for (id, x, w, align, title) in &cols {
-                if *x >= inner.width - BAR_W {
-                    continue; // колонка целиком за правым краем окна списка
+                // Culling: колонка целиком за правым/левым краем окна списка.
+                if x + x_off >= inner.width - BAR_W || x + x_off + *w <= 0.0 {
+                    continue;
                 }
-                let cell =
-                    Rectangle::new(Point::new(inner.x + x, inner.y), Size::new(*w, HEADER_H));
+                let cell = Rectangle::new(
+                    Point::new(inner.x + x + x_off, inner.y),
+                    Size::new(*w, HEADER_H),
+                );
                 let sorted = self.sort.prop == id.sort_prop();
                 // Якорь fill_text = точка привязки по align (iced 0.14):
                 // Left — левый край текста, Right — правый край.
@@ -402,7 +477,8 @@ where
             renderer.with_layer(body, |renderer| {
                 for i in first..last {
                     let y = body_y + ROW_H * i as f32 - scroll;
-                    let row = Rectangle::new(Point::new(inner.x, y), Size::new(body_w, ROW_H));
+                    let row =
+                        Rectangle::new(Point::new(inner.x + x_off, y), Size::new(body_w, ROW_H));
                     let selected = self.selection.contains(i);
                     let hovered = state.hover_row == Some(i);
                     let behind = if selected {
@@ -417,7 +493,7 @@ where
                         let area = if full_row {
                             row
                         } else {
-                            Rectangle::new(row.position(), Size::new(cols[0].2, ROW_H))
+                            Rectangle::new(Point::new(row.x, row.y), Size::new(cols[0].2, ROW_H))
                         };
                         renderer.fill_quad(
                             renderer::Quad {
@@ -443,8 +519,8 @@ where
                     }
                     let entry = &self.entries[i];
                     for (id, x, w, align, _) in &cols {
-                        if *x >= inner.width - BAR_W {
-                            continue; // колонка целиком за правым краем окна списка
+                        if x + x_off >= inner.width - BAR_W || x + x_off + *w <= 0.0 {
+                            continue; // колонка целиком за краем окна списка
                         }
                         let text_s = cell_text(entry, *id);
                         // В колонке Name — буква-иконка записи, текст со сдвигом.
@@ -453,16 +529,20 @@ where
                             ellipsize(renderer, &text_s, font, TEXT_SIZE, w - 8.0 - icon_off);
                         let (text_x, text_w, align_x) = match align {
                             ColAlign::Left => (
-                                inner.x + x + 4.0 + icon_off,
+                                inner.x + x + x_off + 4.0 + icon_off,
                                 w - 8.0 - icon_off,
                                 text::Alignment::Left,
                             ),
-                            ColAlign::Right => {
-                                (inner.x + x + w - 4.0, w - 8.0, text::Alignment::Right)
-                            }
+                            ColAlign::Right => (
+                                inner.x + x + x_off + w - 4.0,
+                                w - 8.0,
+                                text::Alignment::Right,
+                            ),
                         };
-                        let cell =
-                            Rectangle::new(Point::new(inner.x + *x, y), Size::new(*w, ROW_H));
+                        let cell = Rectangle::new(
+                            Point::new(inner.x + *x + x_off, y),
+                            Size::new(*w, ROW_H),
+                        );
                         if *id == ColId::Name {
                             let (glyph, fill) =
                                 item_glyph(entry.is_dir, fs::is_archive(&entry.name));
@@ -470,7 +550,7 @@ where
                                 renderer,
                                 glyph,
                                 12.0,
-                                Point::new(inner.x + x + 11.0, y + ROW_H / 2.0),
+                                Point::new(inner.x + x + x_off + 11.0, y + ROW_H / 2.0),
                                 fill,
                                 cell,
                             );
@@ -542,10 +622,14 @@ where
                 if grid {
                     // Вертикальные линии сетки (LVS_EX_GRIDLINES).
                     for (_, x, w, _, _) in &cols {
+                        let gx = inner.x + x + x_off + w - 1.0;
+                        if gx < inner.x || gx > inner.x + inner.width - BAR_W {
+                            continue; // граница за краем окна
+                        }
                         renderer.fill_quad(
                             renderer::Quad {
                                 bounds: Rectangle::new(
-                                    Point::new(inner.x + x + w - 1.0, body_y),
+                                    Point::new(gx, body_y),
                                     Size::new(1.0, body_h),
                                 ),
                                 ..renderer::Quad::default()
@@ -556,13 +640,26 @@ where
                 }
             }); // конец body-слоя: строки не перекрывают шапку
 
-            // ——— Полоса прокрутки (вертикальная) ———
+            // ——— Полосы прокрутки: Details переполняется по обоим осям
+            // (после ресайза колонок — по ширине; Win32 показывает обе) ———
+            let hw = if m.total_w > m.body_w { BAR_W } else { 0.0 };
+            if hw > 0.0 {
+                draw_h_scrollbar(
+                    renderer,
+                    Rectangle::new(
+                        Point::new(inner.x, inner.y + inner.height - BAR_W),
+                        Size::new(inner.width - BAR_W, BAR_W),
+                    ),
+                    state.scroll_x,
+                    m.total_w,
+                );
+            }
             if m.total_h > body_h {
                 draw_v_scrollbar(
                     renderer,
                     Rectangle::new(
                         Point::new(inner.x + inner.width - BAR_W, body_y),
-                        Size::new(BAR_W, body_h),
+                        Size::new(BAR_W, body_h - hw),
                     ),
                     scroll,
                     m.total_h,
@@ -592,6 +689,10 @@ where
         }
         let bounds = layout.bounds();
         let m = self.metrics(bounds.width - 2.0, bounds.height - 2.0);
+        // Прокрутка не уезжает за полотно (колонки могли сузиться при
+        // ресайзе — scroll_x держим в допустимом диапазоне).
+        state.scroll_x = state.scroll_x.min((m.total_w - m.body_w).max(0.0));
+        state.scroll_y = state.scroll_y.min((m.total_h - m.body_h).max(0.0));
         let n = self.entries.len();
         let page = if m.col_major {
             m.items_per_col
@@ -612,6 +713,10 @@ where
                     // колонки вбок (семантика Win32).
                     state.scroll_x =
                         (state.scroll_x - d).clamp(0.0, (m.total_w - m.body_w).max(0.0));
+                } else if self.view_mode == 3 && state.shift {
+                    // Details: Shift+колесо — горизонтально (Win32).
+                    state.scroll_x =
+                        (state.scroll_x - d).clamp(0.0, (m.total_w - m.body_w).max(0.0));
                 } else {
                     state.scroll_y =
                         (state.scroll_y - d).clamp(0.0, (m.total_h - m.body_h).max(0.0));
@@ -620,20 +725,40 @@ where
                 shell.request_redraw();
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                // Ресайз границы колонки (HDN_TRACK): ширина колонки слева.
+                if let Some((idx, x0, w0)) = state.resize {
+                    if let Some(p) = cursor.position() {
+                        let nw = (w0 + (p.x - x0)).max(COL_MIN_W);
+                        shell.publish((self.on_width)(idx, nw));
+                        shell.request_redraw();
+                    }
+                    return;
+                }
                 let item = self.item_at(bounds, cursor, state, &m);
                 let prev = state.hover_row;
                 if item != prev {
                     state.hover_row = item;
                     shell.request_redraw();
                 }
-                // Протяжка с зажатой ЛКМ: диапазон от якоря нажатия
-                // (Win32 ListView drag-select; select_range по anchor).
-                if state.drag_row.is_some()
-                    && let Some(index) = item
-                    && item != prev
-                {
-                    shell.publish((self.on_click)(index, false, true));
-                    shell.request_redraw();
+                if state.drag_row.is_some() {
+                    // Смещение свыше порога снимает кандидата в двойной
+                    // клик (Win32: двойным считается клик БЕЗ протяжки).
+                    if state.pending_double
+                        && let Some(p) = cursor.position()
+                        && ((p.x - state.press_pt.0).abs() > 3.0
+                            || (p.y - state.press_pt.1).abs() > 3.0)
+                    {
+                        state.pending_double = false;
+                    }
+                    // Протяжка: диапазон от якоря нажатия (select_range по
+                    // anchor); drag_sent отсекает повторы строк.
+                    if let Some(index) = item
+                        && state.drag_sent != Some(index)
+                    {
+                        state.drag_sent = Some(index);
+                        shell.publish((self.on_click)(index, false, true));
+                        shell.request_redraw();
+                    }
                 }
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
@@ -644,7 +769,7 @@ where
                 // (Panel.cpp:721, PanelItems.cpp:1396-1440).
                 if self.view_mode == 3
                     && let Some(pos) = cursor.position()
-                    && self.header_at(bounds, cursor).is_some()
+                    && self.header_at(bounds, cursor, state.scroll_x).is_some()
                 {
                     shell.publish((self.on_header_ctx)(pos.x, pos.y));
                     shell.capture_event();
@@ -664,16 +789,34 @@ where
                 if !cursor.is_over(bounds) {
                     return;
                 }
+                // Граница колонки в шапке → ресайз (HDN_BEGINTRACK).
+                if self.view_mode == 3 {
+                    let cols = self.column_layout(bounds.width - 2.0 - BAR_W);
+                    if let Some(idx) = self.divider_at(bounds, cursor, &cols, state.scroll_x)
+                        && let Some(p) = cursor.position()
+                    {
+                        let w0 = cols
+                            .iter()
+                            .find(|(id, ..)| *id == FS_COLUMNS[idx].id)
+                            .map(|(_, _, w, ..)| *w)
+                            .unwrap_or(100.0);
+                        state.resize = Some((idx, p.x, w0));
+                        shell.capture_event();
+                        return;
+                    }
+                }
                 // Клик по заголовку колонки → сортировка (OnColumnClick);
                 // заголовок есть только в режиме Details.
                 if self.view_mode == 3
-                    && let Some(col) = self.header_at(bounds, cursor)
+                    && let Some(col) = self.header_at(bounds, cursor, state.scroll_x)
                 {
                     shell.publish((self.on_header)(col));
                     shell.capture_event();
                     return;
                 }
                 let Some(index) = self.item_at(bounds, cursor, state, &m) else {
+                    state.drag_row = None;
+                    state.pending_double = false;
                     shell.publish((self.on_click)(usize::MAX, state.ctrl, state.shift));
                     shell.capture_event();
                     return;
@@ -685,26 +828,38 @@ where
                     Some((t, i)) if i == index && now.duration_since(t) < Duration::from_millis(500)
                 );
                 state.last_click = Some((now, index));
-                if double {
-                    shell.publish((self.on_activate)(index));
-                } else {
-                    // Якорь протяжки ЛКМ (drag-select диапазона).
-                    state.drag_row = Some(index);
-                    shell.publish((self.on_click)(index, state.ctrl, state.shift));
+                // Win32 ListView: протяжка работает и со «второго» клика —
+                // double активируем на отпускании, только если мышь не
+                // двигалась; иначе это drag (клик + протяжка с файла).
+                state.drag_row = Some(index);
+                state.drag_sent = Some(index);
+                state.pending_double = double;
+                if let Some(p) = cursor.position() {
+                    state.press_pt = (p.x, p.y);
                 }
+                shell.publish((self.on_click)(index, state.ctrl, state.shift));
                 shell.capture_event();
                 shell.request_redraw();
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 let start = state.drag_row.take();
-                // LVS_EX_ONECLICKACTIVATE: активация по отпусканию без
-                // протяжки (иначе drag-select сразу открывал бы файлы).
-                if self.prefs.single_click
-                    && let Some(start) = start
-                    && self.item_at(bounds, cursor, state, &m) == Some(start)
+                let dbl = std::mem::take(&mut state.pending_double);
+                state.drag_sent = None;
+                state.resize = None;
+                if let Some(start) = start
+                    && let Some(end) = self.item_at(bounds, cursor, state, &m)
+                    && end == start
                 {
-                    shell.publish((self.on_activate)(start));
+                    if dbl {
+                        // Двойной клик без протяжки → активация (открыть).
+                        shell.publish((self.on_activate)(end));
+                    } else if self.prefs.single_click {
+                        // LVS_EX_ONECLICKACTIVATE: активация по отпусканию
+                        // (протяжки не было — курсор вернулся на строку).
+                        shell.publish((self.on_activate)(end));
+                    }
                 }
+                shell.request_redraw();
             }
             Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
                 state.shift = m.shift();
@@ -779,12 +934,26 @@ where
 
     fn mouse_interaction(
         &self,
-        _tree: &Tree,
-        _layout: Layout<'_>,
-        _cursor: mouse::Cursor,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
         _viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
+        let state = tree.state.downcast_ref::<ListState>();
+        if state.resize.is_some() {
+            return mouse::Interaction::ResizingColumn;
+        }
+        if self.view_mode == 3 {
+            let bounds = layout.bounds();
+            let cols = self.column_layout(bounds.width - 2.0 - BAR_W);
+            if self
+                .divider_at(bounds, cursor, &cols, state.scroll_x)
+                .is_some()
+            {
+                return mouse::Interaction::ResizingColumn;
+            }
+        }
         mouse::Interaction::None
     }
 }
@@ -983,9 +1152,11 @@ where
         let (r, c) = if m.col_major {
             ((rel_y / m.cell_h) as usize, (rel_x / m.cell_w) as usize)
         } else {
+            // Кламп колонки: в Details колонка одна (строка — вся ширина
+            // полотна), горизонтальная прокрутка не должна сдвигать hit-test.
             (
                 (rel_y / m.cell_h) as usize,
-                (rel_x / m.cell_w).floor() as usize,
+                ((rel_x / m.cell_w).floor() as usize).min(m.cols - 1),
             )
         };
         let index = if m.col_major {
@@ -997,13 +1168,13 @@ where
     }
 
     /// Колонка под курсором в строке заголовков (только Details).
-    fn header_at(&self, bounds: Rectangle, cursor: mouse::Cursor) -> Option<ColId> {
+    fn header_at(&self, bounds: Rectangle, cursor: mouse::Cursor, scroll_x: f32) -> Option<ColId> {
         let pos = cursor.position()?;
         if pos.y < bounds.y + 1.0 || pos.y >= bounds.y + 1.0 + HEADER_H {
             return None;
         }
         let cols = self.column_layout(bounds.width - 2.0 - BAR_W);
-        let x = pos.x - (bounds.x + 1.0);
+        let x = pos.x - (bounds.x + 1.0) + scroll_x;
         cols.iter()
             .find(|(_, cx, cw, _, _)| x >= *cx && x < cx + cw)
             .map(|(id, _, _, _, _)| *id)
@@ -1223,10 +1394,12 @@ pub fn details_list<'a, Message>(
     prefs: &'a Prefs,
     view_mode: u8,
     visible: &'a [bool; 8],
+    col_w: &'a [f32; 8],
     on_click: impl Fn(usize, bool, bool) -> Message + 'a,
     on_activate: impl Fn(usize) -> Message + 'a,
     on_header: impl Fn(ColId) -> Message + 'a,
     on_header_ctx: impl Fn(f32, f32) -> Message + 'a,
+    on_width: impl Fn(usize, f32) -> Message + 'a,
     on_context: impl Fn(usize, f32, f32) -> Message + 'a,
     rename: Option<(usize, String)>,
 ) -> Element<'a, Message>
@@ -1240,11 +1413,85 @@ where
         prefs,
         view_mode,
         visible,
+        col_w,
         on_click,
         on_activate,
         on_header,
         on_header_ctx,
+        on_width,
         on_context,
         rename,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zfm_core::model::{Prefs, Selection, SortState};
+
+    fn make<'a>(entries: &'a [FsEntry], col_w: &'a [f32; 8]) -> DetailsList<'a, ()> {
+        // Заглушки-константы статичны → живут 'static → под 'a.
+        static SEL: std::sync::OnceLock<Selection> = std::sync::OnceLock::new();
+        static SORT: std::sync::OnceLock<SortState> = std::sync::OnceLock::new();
+        static PREFS: std::sync::OnceLock<Prefs> = std::sync::OnceLock::new();
+        let sel = SEL.get_or_init(Selection::default);
+        let sort = SORT.get_or_init(SortState::default);
+        let prefs = PREFS.get_or_init(Prefs::default);
+        static VISIBLE: [bool; 8] = [true; 8];
+        DetailsList::new(
+            entries,
+            sel,
+            sort,
+            prefs,
+            3,
+            &VISIBLE,
+            col_w,
+            |_, _, _| (),
+            |_| (),
+            |_| (),
+            |_, _| (),
+            |_, _| (),
+            |_, _, _| (),
+            None,
+        )
+    }
+
+    #[test]
+    fn details_total_widens_with_resized_columns() {
+        // Ресайз колонок вправо → полотно шире окна (h-прокрутка), а не клип.
+        let entries: Vec<FsEntry> = Vec::new();
+        let base = [0.0; 8];
+        let m = make(&entries, &base).metrics(300.0, 200.0);
+        let wide = [0.0, 500.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mw = make(&entries, &wide).metrics(300.0, 200.0);
+        assert!(
+            mw.total_w > m.total_w + 300.0,
+            "широкая колонка не расширила полотно: {} vs {}",
+            mw.total_w,
+            m.total_w
+        );
+        assert!(
+            mw.total_w > mw.body_w,
+            "переполнение не видно полосе прокрутки"
+        );
+    }
+
+    #[test]
+    fn column_layout_uses_resized_width_and_keeps_name_flexible() {
+        let entries: Vec<FsEntry> = Vec::new();
+        let get = |cols: &[(ColId, f32, f32, ColAlign, &'static str)], id: ColId| {
+            cols.iter().find(|(i, ..)| *i == id).unwrap().2
+        };
+        // Широкое полотно: Name вне минимума и реально гибкий.
+        let cols0 = make(&entries, &[0.0; 8]).column_layout(1200.0);
+        let size0 = get(&cols0, ColId::Size);
+        let name0 = get(&cols0, ColId::Name);
+        assert!(name0 > 200.0, "Name должен быть гибким: {name0}");
+
+        let col_w = [0.0, 220.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let cols = make(&entries, &col_w).column_layout(1200.0);
+        assert_eq!(get(&cols, ColId::Size), 220.0, "ширина берётся из col_w");
+        // Name гибкая: компенсирует разницу ширины колонки Size.
+        assert_eq!(get(&cols, ColId::Name), name0 - (220.0 - size0));
+    }
 }

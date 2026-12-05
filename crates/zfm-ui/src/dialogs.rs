@@ -700,7 +700,9 @@ pub fn add_view<'a, M: Clone + 'a>(
         ]
         .spacing(6)
         .align_y(iced::alignment::Vertical::Center),
-        scrollable(row![left, right].spacing(24)).height(Length::Fill),
+        scrollable(row![left, right].spacing(24))
+            .width(Length::Fill)
+            .height(Length::Fill),
         error_line,
         container(buttons)
             .width(Length::Fill)
@@ -839,7 +841,9 @@ pub fn folders_view<'a, Message: Clone + 'a>(
         })
         .collect();
 
-    let list = scrollable(column(rows).width(Length::Fill)).height(Length::Fill);
+    let list = scrollable(column(rows).width(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fill);
 
     // Кнопки OK/Cancel (OK_CANCEL макрос .rc — справа внизу).
     let btn = |label: &'a str, msg: FoldersDialogMsg| {
@@ -1110,6 +1114,14 @@ pub struct LinkState {
 pub struct ProgressState {
     pub title: String,
     pub info: String,
+    /// Момент старта операции (Elapsed time).
+    pub started: std::time::Instant,
+    /// Процент выполнения (0..=100) из потока -bsp1.
+    pub pct: u32,
+    /// Всего байт (0 = неизвестно).
+    pub total: u64,
+    /// Текущий файл.
+    pub current: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1161,6 +1173,8 @@ pub enum M4Msg {
     LinkOk,
     /// Перехват колеса на подложке модалки (без действия).
     Backdrop,
+    /// Отмена текущей операции 7z (прогресс-диалог).
+    CancelOp,
 }
 
 /// Итог обработки (app.rs применяет).
@@ -1273,12 +1287,16 @@ fn m4_label<'a, M: Clone + 'a>(t: impl Into<String>) -> Element<'a, M> {
 }
 
 fn btn<'a, M: Clone + 'a>(caption: &str, msg: M) -> Element<'a, M> {
+    // width/height ДО align_*: center_x/y в iced 0.14 перетирают размер
+    // (center_x(w) == width(w).align_x(Center)) — кнопки становились
+    // Fill×Fill гигантами (баг скриншотов Options/Properties/About).
     mouse_area(
         container(m4_label(caption))
-            .width(Length::Fixed(84.0))
+            .width(Length::Shrink)
             .height(Length::Fixed(23.0))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
+            .padding(Padding::new(0.0).left(18.0).right(18.0))
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(iced::alignment::Vertical::Center)
             .style(|_| container::Style {
                 background: Some(theme::chrome_bg()),
                 border: theme::border1(theme::BORDER),
@@ -1289,12 +1307,8 @@ fn btn<'a, M: Clone + 'a>(caption: &str, msg: M) -> Element<'a, M> {
     .into()
 }
 
-fn win_style<'a, M: Clone + 'a>(
-    body: Element<'a, M>,
-    w: f32,
-    h: f32,
-    map: impl Fn(M4Msg) -> M + Copy + 'a,
-) -> Element<'a, M> {
+/// Модальный слой: скрим + центрированный фикс-диалог (M4 и Extract).
+fn modal_style<'a, M: Clone + 'a>(body: Element<'a, M>, w: f32, h: f32, msg: M) -> Element<'a, M> {
     let dialog = container(body)
         .width(Length::Fixed(w))
         .height(Length::Fixed(h))
@@ -1304,6 +1318,7 @@ fn win_style<'a, M: Clone + 'a>(
             border: theme::border1(theme::BORDER),
             ..Default::default()
         });
+    let back = msg.clone();
     mouse_area(
         container(dialog)
             .width(Length::Fill)
@@ -1315,9 +1330,18 @@ fn win_style<'a, M: Clone + 'a>(
                 ..Default::default()
             }),
     )
-    .on_press(map(M4Msg::Close))
-    .on_scroll(move |_| map(M4Msg::Backdrop))
+    .on_press(msg)
+    .on_scroll(move |_| back.clone())
     .into()
+}
+
+fn win_style<'a, M: Clone + 'a>(
+    body: Element<'a, M>,
+    w: f32,
+    h: f32,
+    map: impl Fn(M4Msg) -> M + Copy + 'a,
+) -> Element<'a, M> {
+    modal_style(body, w, h, map(M4Msg::Backdrop))
 }
 
 fn m4_field<'a, M: Clone + 'a>(
@@ -1455,7 +1479,11 @@ pub fn m4_view<'a, M: Clone + 'a>(
                 .collect();
             let body = column![
                 m4_label(s.title.clone()),
-                scrollable(column(rows).spacing(3)).height(Length::Fill),
+                // width(Fill): scrollable по умолчанию сжимается по содержимому —
+                // значения Path/Size обрезались (баг Properties, image-12).
+                scrollable(column(rows).spacing(3))
+                    .width(Length::Fill)
+                    .height(Length::Fill),
                 container(row![btn("OK", map(M4Msg::Close))].spacing(8))
                     .width(Length::Fill)
                     .align_x(iced::alignment::Horizontal::Right),
@@ -1522,7 +1550,8 @@ pub fn m4_view<'a, M: Clone + 'a>(
                 .map(|(k, name)| {
                     no_hand(
                         radio(*name, k, Some(s.kind), move |v| map(M4Msg::LinkKind(v)))
-                            .size(TEXT_SIZE),
+                            .size(TEXT_SIZE)
+                            .text_size(TEXT_SIZE),
                     )
                 })
                 .collect();
@@ -1552,23 +1581,120 @@ pub fn m4_view<'a, M: Clone + 'a>(
             win_style(body.into(), W_COPY, 360.0, map)
         }
         M4Dialog::Progress(s) => {
+            let elapsed = s.started.elapsed().as_secs_f32();
+            let fmt_t = |t: f32| -> String {
+                let t = t.max(0.0) as u64;
+                format!("{}:{:02}:{:02}", t / 3600, (t / 60) % 60, t % 60)
+            };
+            let fmt_b = |v: u64| -> String {
+                let d = v.to_string();
+                let mut out = String::with_capacity(d.len() + d.len() / 3);
+                for (i, c) in d.chars().enumerate() {
+                    if i > 0 && (d.len() - i).is_multiple_of(3) {
+                        out.push(' ');
+                    }
+                    out.push(c);
+                }
+                out
+            };
+            let rate = if elapsed > 0.3 && s.pct > 0 {
+                s.pct as f32 / elapsed
+            } else {
+                0.0
+            };
+            let rem = if rate > 0.0 {
+                (100.0 - s.pct.min(100) as f32) / rate
+            } else {
+                0.0
+            };
+            let speed = if elapsed > 0.3 && s.total > 0 {
+                s.total as f32 * s.pct.min(100) as f32 / 100.0 / elapsed
+            } else {
+                0.0
+            };
+            let processed = s.total * u64::from(s.pct.min(100)) / 100;
+            let speed_s = if speed <= 0.0 {
+                "--".to_string()
+            } else if speed < 1024.0 * 1024.0 {
+                format!("{:.0} KB/s", speed / 1024.0)
+            } else {
+                format!("{:.1} MB/s", speed / (1024.0 * 1024.0))
+            };
+            let row2 = |l: &'static str, v: String| -> Element<'a, M> {
+                row![
+                    container(m4_label(l)).width(Length::Fixed(140.0)),
+                    text(v).size(TEXT_SIZE).color(theme::TEXT),
+                ]
+                .spacing(8)
+                .align_y(iced::alignment::Vertical::Center)
+                .into()
+            };
+            let pct = s.pct.min(100) as u16;
+            let bar = container(
+                row![
+                    container(text(""))
+                        .width(Length::FillPortion(pct))
+                        .height(Length::Fill)
+                        .style(|_| container::Style {
+                            background: Some(theme::HIGHLIGHT.into()),
+                            ..Default::default()
+                        }),
+                    container(text(""))
+                        .width(Length::FillPortion(100 - pct))
+                        .height(Length::Fill)
+                        .style(|_| container::Style {
+                            background: Some(theme::CONTENT_BG.into()),
+                            ..Default::default()
+                        }),
+                ]
+                .spacing(0),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(16.0))
+            .style(|_| container::Style {
+                border: theme::border1(theme::BORDER),
+                ..Default::default()
+            });
             let body = column![
                 m4_label(s.title.clone()),
-                m4_label("Elapsed time:"),
-                m4_label("Remaining time:"),
                 text(s.info.clone())
                     .size(TEXT_SIZE)
                     .color(theme::TEXT)
                     .wrapping(text::Wrapping::WordOrGlyph),
-                m4_label("Speed:"),
-                m4_label("Processed:"),
-                m4_label("Total:"),
-                container(row![btn("Cancel", map(M4Msg::Close))].spacing(8))
+                bar,
+                row2("Elapsed time:", fmt_t(elapsed)),
+                row2(
+                    "Remaining time:",
+                    if rate > 0.0 {
+                        fmt_t(rem)
+                    } else {
+                        "--".to_string()
+                    }
+                ),
+                row2("Speed:", speed_s),
+                row2("Processed:", fmt_b(processed)),
+                row2(
+                    "Total:",
+                    if s.total > 0 {
+                        fmt_b(s.total)
+                    } else {
+                        "--".to_string()
+                    }
+                ),
+                row2(
+                    "Current:",
+                    if s.current.is_empty() {
+                        "--".to_string()
+                    } else {
+                        s.current.clone()
+                    }
+                ),
+                container(row![btn("Cancel", map(M4Msg::CancelOp))].spacing(8))
                     .width(Length::Fill)
                     .align_x(iced::alignment::Horizontal::Right),
             ]
             .spacing(8);
-            win_style(body.into(), W_LIST, 280.0, map)
+            win_style(body.into(), W_LIST, 380.0, map)
         }
     }
 }
@@ -1615,7 +1741,20 @@ fn options_view<'a, M: Clone + 'a>(
             column![
                 m4_label("Associate 7-Zip with:"),
                 row![btn("+", map(M4Msg::Close)), btn("+", map(M4Msg::Close))].spacing(8),
-                scrollable(column(items).spacing(2)).height(Length::Fill),
+                // Список как SysListView32 эталона: во всю ширину, с рамкой
+                // (ширина scrollable по умолчанию = по содержимому — сжимался).
+                container(
+                    scrollable(column(items).spacing(2).padding(Padding::new(4.0)))
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(theme::content_bg()),
+                    border: theme::border1(theme::BORDER),
+                    ..Default::default()
+                }),
             ]
             .spacing(6)
             .into()
@@ -1674,18 +1813,24 @@ fn options_view<'a, M: Clone + 'a>(
         .into(),
         2 => column![
             m4_label("Working folder"),
-            no_hand(radio(
-                "System temp folder",
-                0usize,
-                Some(s.work_mode),
-                move |v| { map(M4Msg::OptWorkMode(v)) },
-            )),
-            no_hand(radio("Current", 1usize, Some(s.work_mode), move |v| {
-                map(M4Msg::OptWorkMode(v))
-            })),
-            no_hand(radio("Specified:", 2usize, Some(s.work_mode), move |v| {
-                map(M4Msg::OptWorkMode(v))
-            })),
+            no_hand(
+                radio("System temp folder", 0usize, Some(s.work_mode), move |v| {
+                    map(M4Msg::OptWorkMode(v))
+                },)
+                .text_size(TEXT_SIZE)
+            ),
+            no_hand(
+                radio("Current", 1usize, Some(s.work_mode), move |v| {
+                    map(M4Msg::OptWorkMode(v))
+                })
+                .text_size(TEXT_SIZE),
+            ),
+            no_hand(
+                radio("Specified:", 2usize, Some(s.work_mode), move |v| {
+                    map(M4Msg::OptWorkMode(v))
+                })
+                .text_size(TEXT_SIZE),
+            ),
             row![m4_field(&s.work_path, move |v| map(M4Msg::OptWorkPath(v)))].spacing(6),
             no_hand(
                 checkbox(s.work_removable)
@@ -1913,6 +2058,7 @@ pub fn extract_view<'a, M: Clone + 'a>(
         .on_input(move |v| map(ExtractMsg::Password(v)))
         .into();
     let body = column![
+        m4_label("Extract"),
         add_label("E&xtract to:"),
         add_field(&state.path, move |v| map(ExtractMsg::Path(v))),
         row![
@@ -1963,42 +2109,12 @@ pub fn extract_view<'a, M: Clone + 'a>(
                 .on_toggle_maybe(Some(move |_| map(ExtractMsg::NtSecurity)))
         ),
         row![
-            mouse_area(
-                container(add_label("OK"))
-                    .width(Length::Fixed(72.0))
-                    .height(Length::Fixed(22.0))
-                    .padding(Padding::new(3.0))
-                    .style(|_| container::Style {
-                        background: Some(theme::chrome_bg()),
-                        border: theme::border1(theme::BORDER),
-                        ..Default::default()
-                    }),
-            )
-            .on_press(map(ExtractMsg::Ok)),
-            mouse_area(
-                container(add_label("Cancel"))
-                    .width(Length::Fixed(72.0))
-                    .height(Length::Fixed(22.0))
-                    .padding(Padding::new(3.0))
-                    .style(|_| container::Style {
-                        background: Some(theme::chrome_bg()),
-                        border: theme::border1(theme::BORDER),
-                        ..Default::default()
-                    }),
-            )
-            .on_press(map(ExtractMsg::Cancel)),
+            btn("OK", map(ExtractMsg::Ok)),
+            btn("Cancel", map(ExtractMsg::Cancel)),
         ]
         .spacing(8),
     ]
-    .spacing(8)
-    .padding(Padding::new(12.0));
+    .spacing(8);
 
-    container(body)
-        .style(|_| container::Style {
-            background: Some(theme::CHROME_BG.into()),
-            border: theme::border1(theme::BORDER),
-            text_color: Some(theme::TEXT),
-            ..Default::default()
-        })
-        .into()
+    modal_style(body.into(), 520.0, 420.0, map(ExtractMsg::Cancel))
 }
